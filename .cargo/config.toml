@@ -1,0 +1,10 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  # Aucune DLL d'execution a cote du programme : rien a usurper.
+  "-Ctarget-feature=+crt-static",
+  # Control Flow Guard et pile fantome materielle (CET).
+  "-Ccontrol-flow-guard",
+  "-Clink-arg=/CETCOMPAT",
+  # Les DLL liees au programme ne sont cherchees que dans System32.
+  "-Clink-arg=/DEPENDENTLOADFLAG:0x800",
+]
