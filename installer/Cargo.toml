@@ -2,6 +2,7 @@
 name = "installateur"
 version = "1.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
 description = "Installe Explorateur RS dans Program Files"
 
 # Projet a part : il embarque l'executable deja compile de l'explorateur.

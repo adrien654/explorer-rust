@@ -95,3 +95,8 @@ cargo test
 plus, un instant, l'avertissement réel de Windows. L'installateur a ses tests dans `installer/`.
 `cargo build --features uitest` ajoute le pilotage de l'interface par script
 (`EXPLORER_RS_SCRIPT`, voir `src/uitest.rs`).
+
+## Licence
+
+[GPL-3.0](LICENSE) : chacun peut utiliser, modifier et redistribuer ce programme, à condition de
+partager le code de sa version sous la même licence.
