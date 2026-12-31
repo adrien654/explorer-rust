@@ -5,7 +5,7 @@ Projet indépendant, sans lien avec Microsoft.
 
 ## Installer
 
-[Télécharger `Explorateur-RS-Setup.exe`](https://github.com/adrien654/explorateur-rs/releases/latest) (Windows 11, 64 bits). Il installe le programme pour tous les comptes, dans
+[Télécharger `Explorateur-RS-Setup.exe`](https://github.com/adrien654/explorer-rust/releases/latest) (Windows 11, 64 bits). Il installe le programme pour tous les comptes, dans
 `C:\Program Files\Explorateur RS`, avec un raccourci dans le menu Démarrer. Le retrait se
 fait depuis Paramètres > Applications. L'Explorateur de Windows n'est pas modifié.
 `/S` installe ou désinstalle sans question.
