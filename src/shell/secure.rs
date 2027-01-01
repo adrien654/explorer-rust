@@ -181,6 +181,8 @@ impl Jail {
             let u = JOBOBJECT_BASIC_UI_RESTRICTIONS {
                 UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
                     | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                    | JOB_OBJECT_UILIMIT_HANDLES
+                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
                     | JOB_OBJECT_UILIMIT_DESKTOP
                     | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
                     | JOB_OBJECT_UILIMIT_EXITWINDOWS

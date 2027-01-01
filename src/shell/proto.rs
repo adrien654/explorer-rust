@@ -7,6 +7,9 @@ use std::io::{self, BufRead, Read, Write};
 pub const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 /// Un processus compromis ne doit pas pouvoir remplir la memoire.
 const MAX_LINE: u64 = 16 * 1024 * 1024;
+/// Un chemin Windows fait au plus 32 767 caracteres.
+const MAX_TEXT: usize = 100_000;
+const MAX_ITEMS: usize = 5000;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Req {
@@ -62,7 +65,13 @@ pub fn read_reply(inp: &mut impl BufRead) -> io::Result<(Reply, Vec<u8>)> {
     if inp.take(MAX_LINE).read_until(b'\n', &mut line)? == 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    let r: Reply = serde_json::from_slice(&line)?;
+    let mut r: Reply = serde_json::from_slice(&line)?;
+    // Un processus compromis ne dicte pas des noms demesures a l'affichage.
+    let short = |s: &String| s.len() <= MAX_TEXT;
+    r.display = r.display.filter(short);
+    r.type_name = r.type_name.filter(short);
+    r.items.retain(|i| short(&i.name) && short(&i.path));
+    r.items.truncate(MAX_ITEMS);
     let expected = (r.w as usize).checked_mul(r.h as usize).and_then(|n| n.checked_mul(4));
     if r.len > MAX_PAYLOAD || expected != Some(r.len) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "taille d'image incoherente"));

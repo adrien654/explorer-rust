@@ -115,7 +115,7 @@ pub struct View {
     pub groups: Vec<Group>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Filter {
     pub hidden: bool,
     pub system: bool,
@@ -133,7 +133,7 @@ impl Filter {
     }
 }
 
-pub fn compute_view(e: &[Entry], spec: Spec, f: Filter, types: &dyn Fn(&Entry) -> String) -> View {
+pub fn compute_view(e: &[Entry], spec: Spec, f: Filter, types: &(dyn Fn(&Entry) -> String + Sync)) -> View {
     let ids: Vec<u32> = (0..e.len() as u32).filter(|i| f.shows(&e[*i as usize])).collect();
     let now = now_filetime();
     // Cles calculees une seule fois ; toutes sont totalement ordonnees.
@@ -146,9 +146,7 @@ pub fn compute_view(e: &[Entry], spec: Spec, f: Filter, types: &dyn Fn(&Entry) -
         id: u32,
     }
     let sectioned = e.iter().any(|x| x.section != 0);
-    let mut keys: Vec<K> = ids
-        .into_iter()
-        .map(|id| {
+    let key = |id: u32| {
             let x = &e[id as usize];
             let (num, text) = match spec.sort {
                 Key::Modified => (x.modified, vec![]),
@@ -159,8 +157,19 @@ pub fn compute_view(e: &[Entry], spec: Spec, f: Filter, types: &dyn Fn(&Entry) -
             };
             let group = if x.parent.is_some() { (0, String::new()) } else if sectioned { (x.section as u32, String::new()) } else { group_of(x, spec.group, now, types) };
             K { group, file: !x.is_dir, num, text, name: sort_key(&x.name), id }
+    };
+    // Gros dossier : les cles, de loin le plus long, se calculent a plusieurs.
+    let mut keys: Vec<K> = if ids.len() < 4000 {
+        ids.into_iter().map(key).collect()
+    } else {
+        let n = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 6);
+        std::thread::scope(|s| {
+            let key = &key;
+            let run = |c: &[u32]| c.iter().map(|i| key(*i)).collect::<Vec<K>>();
+            let jobs: Vec<_> = ids.chunks(ids.len().div_ceil(n)).map(|c| (c, std::thread::Builder::new().spawn_scoped(s, move || run(c)).ok())).collect();
+            jobs.into_iter().flat_map(|(c, h)| h.and_then(|h| h.join().ok()).unwrap_or_else(|| run(c))).collect()
         })
-        .collect();
+    };
     if sectioned {
         // Accueil : l'ordre du Shell fait foi (epingles, puis recents).
         keys.sort_by(|a, b| a.group.cmp(&b.group).then(a.id.cmp(&b.id)));
@@ -231,7 +240,7 @@ fn days(ft: u64) -> Option<i64> {
 const MONTHS: [&str; 12] =
     ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
 
-fn group_of(x: &Entry, by: Key, now: u64, types: &dyn Fn(&Entry) -> String) -> (u32, String) {
+fn group_of(x: &Entry, by: Key, now: u64, types: &(dyn Fn(&Entry) -> String + Sync)) -> (u32, String) {
     let g = |n: u32, s: &str| (n, s.to_string());
     match by {
         Key::None => (0, String::new()),
@@ -331,7 +340,7 @@ impl Cancel {
 pub fn list_dir(dir: &Path, cancel: &Cancel, mut partial: impl FnMut(&[Entry])) -> std::io::Result<Vec<Entry>> {
     let mut v = Vec::new();
     let start = Instant::now();
-    let mut next = Duration::from_millis(250);
+    let mut next = Duration::from_millis(90);
     for e in std::fs::read_dir(dir)? {
         if cancel.is() {
             break;
@@ -480,35 +489,50 @@ pub fn walk(roots: Vec<PathBuf>, cancel: &Cancel, show: Filter, keep: impl Fn(&E
     o
 }
 
-/// Previent `changed` quand le contenu direct du dossier bouge.
+/// Previent `changed` quand le contenu direct du dossier bouge. Au retour, la
+/// surveillance est en place ; `cancel` est leve si elle s'interrompt.
 pub fn watch(dir: PathBuf, cancel: Cancel, changed: impl Fn() + Send + 'static) {
     use windows::Win32::Foundation::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Threading::WaitForSingleObject;
-    std::thread::spawn(move || unsafe {
+    struct Handle(HANDLE);
+    unsafe impl Send for Handle {}
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            let _ = unsafe { FindCloseChangeNotification(self.0) };
+        }
+    }
+    let h = unsafe {
         let flags = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_SIZE
             | FILE_NOTIFY_CHANGE_LAST_WRITE
             | FILE_NOTIFY_CHANGE_ATTRIBUTES;
         let Ok(h) = FindFirstChangeNotificationW(&windows::core::HSTRING::from(dir.as_os_str()), false, flags) else { return };
+        Handle(h)
+    };
+    let _ = std::thread::Builder::new().spawn(move || unsafe {
+        let h = h;
         while !cancel.is() {
-            match WaitForSingleObject(h, 400) {
+            match WaitForSingleObject(h.0, 400) {
                 WAIT_OBJECT_0 => {
                     // Une rafale de changements ne donne qu'une actualisation.
-                    std::thread::sleep(Duration::from_millis(200));
-                    if cancel.is() || FindNextChangeNotification(h).is_err() {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if cancel.is() {
+                        break;
+                    }
+                    if FindNextChangeNotification(h.0).is_err() {
+                        cancel.cancel();
                         changed();
                         break;
                     }
                     changed();
-                    std::thread::sleep(Duration::from_millis(300));
+                    std::thread::sleep(Duration::from_millis(250));
                 }
                 WAIT_TIMEOUT => {}
                 _ => break,
             }
         }
-        let _ = FindCloseChangeNotification(h);
     });
 }
 
@@ -591,6 +615,21 @@ mod tests {
         assert_eq!(names(&compute_view(&v, Spec::default(), F, &ty), &v), ["Adir", "zdir", "b9.txt", "b10.txt"]);
         let s = Spec { sort: Key::Size, desc: true, ..Spec::default() };
         assert_eq!(names(&compute_view(&v, s, F, &ty), &v)[2..], ["b9.txt", "b10.txt"]);
+    }
+
+    /// Au-dela de 4000 elements, plusieurs fils calculent les cles.
+    #[test]
+    fn big_folders_sort_like_small_ones() {
+        let v: Vec<_> = (0..9001u64).map(|i| e(&format!("f{}.txt", i * 7919 % 9001), i % 90 == 0, i % 13, 0)).collect();
+        for sort in [Key::Name, Key::Size, Key::Type] {
+            let w = compute_view(&v, Spec { sort, ..Spec::default() }, F, &ty);
+            let rank = |i: &u32| {
+                let x = &v[*i as usize];
+                (!x.is_dir, if sort == Key::Size { x.size } else { 0 }, x.name[1..].trim_end_matches(".txt").parse::<u32>().unwrap())
+            };
+            assert_eq!(w.order.len(), v.len());
+            assert!(w.order.windows(2).all(|p| rank(&p[0]) < rank(&p[1])));
+        }
     }
 
     #[test]
@@ -719,9 +758,10 @@ mod tests {
         watch(d.clone(), c.clone(), move || {
             let _ = tx.send(());
         });
-        std::thread::sleep(Duration::from_millis(300));
+        // Aucune attente : au retour de `watch`, rien ne doit plus echapper.
         std::fs::write(d.join("b.txt"), b"x").unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(!c.is());
         c.cancel();
         assert!(list_dir(&d.join("absent"), &Cancel::default(), |_| {}).is_err());
         std::fs::remove_dir_all(&d).unwrap();

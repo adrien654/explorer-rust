@@ -54,6 +54,10 @@ logiciels (aperçus, icônes, menus) : si l'une tombe, tout tombe. Ici :
 | Copie, corbeille, menu classique, propriétés | Un processus `--op` par opération |
 | Disque ou réseau lent | Aucun accès disque sur le fil de l'interface |
 | Bogue dans l'interface | L'erreur est interceptée à chaque image, l'onglet est rechargé |
+| Serveur réseau muet | Interrogé à part : l'Accueil, les icônes et les dossiers locaux n'attendent pas |
+| Dossier modifié sans arrêt ou supprimé pendant l'affichage | Relectures espacées ; retour au dossier parent |
+| Coupure de courant pendant l'enregistrement des réglages | Écriture complète sur le disque avant remplacement, et copie précédente gardée |
+| Fenêtre fermée pendant une compression ou une extraction | L'opération se termine avant que le programme ne s'arrête |
 | Arrêt brutal de l'interface | Un petit processus parent la relance avec ses onglets (3 fois par minute au plus) |
 
 ## Sécurité
@@ -62,7 +66,8 @@ logiciels (aperçus, icônes, menus) : si l'une tombe, tout tombe. Ici :
 | --- | --- |
 | Fichier piégé qui exploite un lecteur d'icônes ou de miniatures | Lu par un processus cloisonné : intégrité basse, aucun privilège, aucun programme enfant, mémoire limitée |
 | Dossier qui fait envoyer l'identifiant Windows à un serveur (`.lnk`, `.url`, `.library-ms`, `desktop.ini`…) | Ces fichiers sont examinés avant ; ceux qui visent le réseau reçoivent une icône générique |
-| Archive qui écrit hors de son dossier, ou « bombe » | Extraction à part, liens retirés, arrêt avant de remplir le disque |
+| Accueil qui contacte les serveurs des fichiers récents | Ces éléments gardent une icône générique, sans date ni aperçu |
+| Archive qui écrit hors de son dossier, ou « bombe » | Extraction à part, sans pouvoir lancer de programme, liens retirés, arrêt avant de remplir le disque |
 | Fichier venu d'Internet | Avertissement de Windows conservé, marque recopiée sur les fichiers extraits |
 | `photo.jpg.exe`, caractères qui inversent le nom | Extension toujours affichée, confirmation avant ouverture |
 | Faux `cmd.exe` ou fausse DLL dans le dossier affiché | Programmes et DLL pris dans System32 seulement |

@@ -4,12 +4,12 @@ use super::proto::*;
 use std::io::{BufReader, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use windows::Win32::Foundation::HANDLE;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use windows::Win32::Foundation::HANDLE;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL: u32 = 0x0000_4000;
@@ -92,34 +92,86 @@ impl Drop for Worker {
     }
 }
 
+/// Le processus cloisonne, ou celui des types de fichiers.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Files,
+    Types,
+}
+
+static EARLY: Mutex<Vec<(Kind, std::thread::JoinHandle<Option<Worker>>)>> = Mutex::new(Vec::new());
+
+/// Lance des processus pendant que la fenetre se cree ; une premiere demande
+/// leur fait charger le Shell. `Resilient` les prend ensuite a son compte.
+pub fn start_early(kinds: &[Kind]) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut g = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    for k in kinds.iter().copied() {
+        let exe = exe.clone();
+        let t = std::thread::Builder::new().spawn(move || {
+            let mut w = if k == Kind::Types { Worker::spawn_types(&exe) } else { Worker::spawn(&exe) }.ok()?;
+            let req = if k == Kind::Types { Req::Ext { ext: "txt".into(), size: 16 } } else { Req::Icon { path: super::secure::system32().to_string_lossy().into(), size: 16, dir: true } };
+            w.call(&req, Duration::from_secs(5)).ok().map(|_| w)
+        });
+        g.extend(t.ok().map(|t| (k, t)));
+    }
+}
+
+fn take_early(kind: Kind) -> Option<Worker> {
+    let t = {
+        let mut g = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+        let i = g.iter().position(|x| x.0 == kind)?;
+        g.remove(i).1
+    };
+    t.join().ok().flatten()
+}
+
 /// Garde un `Worker` vivant : apres un echec le suivant repart de zero.
 pub struct Resilient {
     exe: std::path::PathBuf,
     /// Le cloisonne, puis celui des types de fichiers.
     w: [Option<Worker>; 2],
     failures: u32,
+    /// Le dernier processus n'a pas pu etre lance du tout.
+    pub down: bool,
 }
 
 impl Resilient {
     pub fn new(exe: std::path::PathBuf) -> Self {
-        Resilient { exe, w: [None, None], failures: 0 }
+        Resilient { exe, w: [None, None], failures: 0, down: false }
+    }
+
+    /// Lance le processus d'avance : la premiere icone n'attendra pas.
+    pub fn warm(&mut self, kind: Kind) -> bool {
+        let k = kind as usize;
+        if self.w[k].is_some() {
+            return true;
+        }
+        if self.failures > 3 {
+            // Echecs en serie : on espace les relances sans jamais renoncer.
+            std::thread::sleep(Duration::from_millis(200 * self.failures.min(10) as u64));
+        }
+        if let Some(w) = take_early(kind) {
+            self.w[k] = Some(w);
+            self.down = false;
+            return true;
+        }
+        match if kind == Kind::Types { Worker::spawn_types(&self.exe) } else { Worker::spawn(&self.exe) } {
+            Ok(w) => self.w[k] = Some(w),
+            Err(e) => {
+                self.failures += 1;
+                crate::log::write(&format!("worker non lance : {e}"));
+            }
+        }
+        self.down = self.w[k].is_none();
+        !self.down
     }
 
     pub fn call(&mut self, req: &Req, timeout: Duration) -> Option<(Reply, Vec<u8>)> {
-        let k = matches!(req, Req::Ext { .. }) as usize;
-        if self.w[k].is_none() {
-            if self.failures > 3 {
-                // Echecs en serie : on espace les relances sans jamais renoncer.
-                std::thread::sleep(Duration::from_millis(200 * self.failures.min(10) as u64));
-            }
-            match if k == 1 { Worker::spawn_types(&self.exe) } else { Worker::spawn(&self.exe) } {
-                Ok(w) => self.w[k] = Some(w),
-                Err(e) => {
-                    self.failures += 1;
-                    crate::log::write(&format!("worker non lance : {e}"));
-                    return None;
-                }
-            }
+        let kind = if matches!(req, Req::Ext { .. }) { Kind::Types } else { Kind::Files };
+        let k = kind as usize;
+        if !self.warm(kind) {
+            return None;
         }
         match self.w[k].as_mut()?.call(req, timeout) {
             Ok(r) => {
@@ -147,6 +199,8 @@ pub enum Done<K> {
     Ok(K, Reply, Vec<u8>),
     Failed(K),
     Dropped(K),
+    /// Aucun processus disponible : a redemander.
+    Lost(K),
 }
 
 type Queue<K> = Arc<(Mutex<Vec<Job<K>>>, Condvar)>;
@@ -156,13 +210,16 @@ pub struct Pool<K> {
 }
 
 impl<K: Send + 'static> Pool<K> {
-    pub fn new(n: usize, timeout: Duration, sink: impl Fn(Done<K>) + Send + Clone + 'static) -> Self {
+    pub fn new(n: usize, timeout: Duration, warm: Option<Kind>, sink: impl Fn(Done<K>) + Send + Clone + 'static) -> Self {
         let q: Queue<K> = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let exe = std::env::current_exe().unwrap_or_default();
         for _ in 0..n {
             let (q, sink, exe) = (q.clone(), sink.clone(), exe.clone());
-            std::thread::spawn(move || {
+            let _ = std::thread::Builder::new().spawn(move || {
                 let mut w = Resilient::new(exe);
+                if let Some(k) = warm {
+                    w.warm(k);
+                }
                 loop {
                     let job = {
                         let mut g = q.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -182,6 +239,7 @@ impl<K: Send + 'static> Pool<K> {
                     }
                     sink(match w.call(&job.req, timeout) {
                         Some((r, d)) if r.ok => Done::Ok(job.key, r, d),
+                        None if w.down => Done::Lost(job.key),
                         _ => Done::Failed(job.key),
                     });
                 }

@@ -224,7 +224,7 @@ pub fn restore_default() -> Res<()> {
 pub fn forget_settings() {
     if let Ok(d) = known(&FOLDERID_LocalAppData) {
         let d = d.join("ExplorerRs");
-        for f in ["state.json", "explorer.log", "explorer.old.log"] {
+        for f in ["state.json", "state.bak", "explorer.log", "explorer.old.log"] {
             let _ = std::fs::remove_file(d.join(f));
         }
         let _ = std::fs::remove_dir(d);

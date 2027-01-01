@@ -102,9 +102,10 @@ pub enum Ev {
     Listed { tab: u64, job: u64, entries: Arc<Vec<Entry>>, view: Arc<View>, fin: bool },
     Failed { tab: u64, job: u64, msg: String },
     /// Le dossier affiche a disparu : on remonte au parent existant.
-    Gone { tab: u64, job: u64, to: Loc },
+    /// (ou l'adresse est un fichier : on montre son dossier).
+    Gone { tab: u64, job: u64, to: Loc, pick: Vec<PathBuf> },
     Viewed { tab: u64, job: u64, view: Arc<View> },
-    Changed { tab: u64, job: u64 },
+    Changed { tab: u64, watch: u64 },
     Kids { key: String, kids: Vec<Node> },
     Quick(Vec<ShellItem>),
     Drives(Vec<DriveInfo>),
@@ -194,7 +195,16 @@ pub struct Tab {
     pub expect: Vec<PathBuf>,
     pub expect_rename: bool,
     pub band: Option<(Pos2, HashSet<u32>)>,
-    pub dirty: bool,
+    /// Lecture en cours, son debut, puis la duree de la derniere.
+    busy: bool,
+    began: Instant,
+    cost: Duration,
+    /// Le contenu affiche est peut-etre perime : a relire quand on le voit.
+    stale: bool,
+    ready_at: Instant,
+    /// Dossiers surveilles, et numero de cette surveillance.
+    watched: Option<(PathBuf, HashSet<PathBuf>)>,
+    watch: u64,
     /// Dossiers deplies dans la liste.
     pub open: HashSet<PathBuf>,
     /// Zone occupee a l'ecran lors de la derniere image.
@@ -202,11 +212,20 @@ pub struct Tab {
 }
 
 impl Tab {
+    fn settled(&mut self) {
+        self.busy = false;
+        self.cost = self.began.elapsed();
+        self.ready_at = Instant::now();
+    }
     pub fn order_pos(&self, id: u32) -> Option<usize> {
         self.view.order.iter().position(|x| *x == id)
     }
     pub fn entry(&self, id: u32) -> Option<&Entry> {
         self.entries.get(id as usize)
+    }
+    /// La selection, dans un ordre quelconque.
+    pub fn chosen(&self) -> impl Iterator<Item = &Entry> {
+        self.sel.iter().filter_map(|i| self.entry(*i))
     }
     pub fn selected(&self) -> Vec<&Entry> {
         let mut v: Vec<u32> = self.sel.iter().copied().collect();
@@ -238,6 +257,15 @@ pub struct Drag {
     pub paths: Vec<PathBuf>,
     pub label: String,
     pub target: Option<(PathBuf, String)>,
+}
+
+/// Un dossier deja lu : y revenir l'affiche aussitot, puis le relit.
+struct Recent {
+    loc: Loc,
+    spec: Spec,
+    filter: Filter,
+    entries: Arc<Vec<Entry>>,
+    view: Arc<View>,
 }
 
 enum Undo {
@@ -276,6 +304,10 @@ pub struct App {
     pub preview: Option<(PathBuf, Option<String>)>,
     undo: Vec<Undo>,
     misc: Arc<Mutex<Resilient>>,
+    /// A part : un reseau muet ne doit pas retenir l'Accueil.
+    net: Arc<Mutex<Resilient>>,
+    /// Derniers dossiers quittes, du plus ancien au plus recent.
+    recent: Vec<Recent>,
     exe: PathBuf,
     faults: Vec<Instant>,
     pub typed: (String, f64),
@@ -305,6 +337,9 @@ pub fn run(args: Vec<OsString>) -> i32 {
         let v: Vec<Loc> = args.iter().filter(|a| *a != "--restore").map(|a| start_loc(a)).collect();
         if v.is_empty() { vec![Loc::Home] } else { v }
     };
+    use crate::shell::host::{Kind, start_early};
+    // Un pour les icones, un pour l'acces rapide, un pour les types.
+    start_early(&[Kind::Files, Kind::Files, Kind::Types]);
     let (w, h) = set.window.unwrap_or((1127.0, 640.0));
     let viewport = ViewportBuilder::default()
         .with_title("Explorateur de fichiers")
@@ -317,7 +352,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let opts = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, dithering: false, ..Default::default() };
     let r = eframe::run_native("ExplorerRs", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, set, start, restore)))));
     match r {
-        Ok(()) => 0,
+        Ok(()) => {
+            // Fenetre fermee : une compression ou une extraction va a son terme.
+            let t = Instant::now();
+            while PACKING.load(Relaxed) > 0 && t.elapsed() < Duration::from_secs(3600) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            0
+        }
         Err(e) => {
             crate::log::write(&format!("eframe : {e}"));
             fatal_box(&format!("L'interface n'a pas pu démarrer.\n\n{e}"));
@@ -355,8 +397,8 @@ fn start_loc(a: &OsString) -> Loc {
     let l = Loc::from_key(&s);
     match &l {
         Loc::Dir(p) => {
-            let p = std::path::absolute(p).unwrap_or_else(|_| p.clone());
-            if p.is_file() { Loc::Dir(p.parent().unwrap_or(&p).into()) } else { Loc::Dir(p) }
+            // Un fichier sera reconnu a la lecture, hors du fil d'affichage.
+            Loc::Dir(std::path::absolute(p).unwrap_or_else(|_| p.clone()))
         }
         _ => l,
     }
@@ -400,6 +442,8 @@ impl App {
             preview: None,
             undo: vec![],
             misc: Arc::new(Mutex::new(Resilient::new(exe.clone()))),
+            net: Arc::new(Mutex::new(Resilient::new(exe.clone()))),
+            recent: vec![],
             exe,
             faults: vec![],
             typed: Default::default(),
@@ -422,7 +466,10 @@ impl App {
             a.add_tab(l);
         }
         a.active = active.min(a.tabs.len().saturating_sub(1));
-        a.load_quick();
+        // L'Accueil lit deja l'acces rapide.
+        if a.tabs.iter().all(|t| t.loc != Loc::Home) {
+            a.load_quick();
+        }
         a.load_drives();
         if crate::shell::secure::is_elevated() {
             a.toast("Lancé en tant qu'administrateur : ce que vous ouvrez d'ici aura aussi tous les droits.");
@@ -449,7 +496,7 @@ impl App {
     // ------------------------------------------------------------ fils
 
     /// Lance `f` sur un fil. Un echec de creation est signale, pas fatal.
-    pub fn bg(&mut self, f: impl FnOnce(&dyn Fn(Ev)) + Send + 'static) {
+    pub fn bg(&mut self, f: impl FnOnce(&dyn Fn(Ev)) + Send + 'static) -> bool {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let r = std::thread::Builder::new().spawn(move || {
             f(&|e| {
@@ -460,6 +507,7 @@ impl App {
         if r.is_err() {
             self.toast("Ressources système insuffisantes.");
         }
+        r.is_ok()
     }
 
     pub fn toast(&mut self, s: impl Into<String>) {
@@ -487,7 +535,7 @@ impl App {
     }
 
     pub fn load_kids(&mut self, loc: &Loc) {
-        let (key, loc, filter, misc) = (loc.to_key(), loc.clone(), self.filter(), self.misc.clone());
+        let (key, loc, filter, net) = (loc.to_key(), loc.clone(), self.filter(), self.net.clone());
         self.bg(move |tx| {
             let kids = match &loc {
                 Loc::ThisPc => {
@@ -496,7 +544,7 @@ impl App {
                     tx(Ev::Drives(d));
                     k
                 }
-                Loc::Network => shell_enum(&misc, CLSID_NETWORK, 25)
+                Loc::Network => shell_enum(&net, CLSID_NETWORK, 25)
                     .into_iter()
                     .filter(|i| i.path.starts_with("\\\\"))
                     .map(|i| Node { label: i.name, loc: Loc::Dir(i.path.into()) })
@@ -581,14 +629,20 @@ impl App {
             expect: vec![],
             expect_rename: false,
             band: None,
-            dirty: false,
+            busy: false,
+            began: Instant::now(),
+            cost: Duration::ZERO,
+            stale: false,
+            ready_at: Instant::now(),
+            watched: None,
+            watch: 0,
             open: Default::default(),
             area: Rect::ZERO,
         };
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
         self.tabs.insert(at, tab);
         self.active = at;
-        self.load(at, false);
+        self.open_tab(at);
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -609,11 +663,11 @@ impl App {
 
     fn remember_place(&mut self) {
         let t = self.tab_mut();
-        let (scroll, sel) = (t.scroll, t.sel_paths());
+        let (scroll, sel) = (t.scroll, if t.sel.len() <= 1000 { t.sel_paths() } else { vec![] });
         let at = t.at;
         if let Some(h) = t.hist.get_mut(at) {
             h.scroll = scroll;
-            h.sel = if sel.len() <= 1000 { sel } else { vec![] };
+            h.sel = sel;
         }
     }
 
@@ -651,10 +705,11 @@ impl App {
         let Some(h) = t.hist.get(t.at).cloned() else { return };
         let spec = self.default_spec(&h.loc);
         let i = self.active;
+        self.keep_recent();
         let t = self.tab_mut();
         t.loc = h.loc;
         t.spec = spec;
-        t.entries = Default::default();
+        discard(std::mem::take(&mut t.entries));
         t.view = Default::default();
         t.sel.clear();
         t.focus = None;
@@ -671,8 +726,57 @@ impl App {
         t.expect_rename = false;
         t.open.clear();
         self.search_due = None;
-        self.load(i, false);
+        self.open_tab(i);
         self.trim_sizes();
+    }
+
+    /// Garde le dossier affiche pour un retour immediat.
+    fn keep_recent(&mut self) {
+        const MAX: usize = 16;
+        const MAX_ENTRIES: usize = 200_000;
+        let filter = self.filter();
+        let t = self.tab();
+        if !matches!(t.state, Load::Ready) || t.search.is_some() || !t.open.is_empty() || t.entries.len() > MAX_ENTRIES / 2 {
+            return;
+        }
+        let new = Recent { loc: t.loc.clone(), spec: t.spec, filter, entries: t.entries.clone(), view: t.view.clone() };
+        self.recent.retain(|r| r.loc != new.loc);
+        self.recent.push(new);
+        while self.recent.len() > MAX || self.recent.iter().map(|r| r.entries.len()).sum::<usize>() > MAX_ENTRIES {
+            discard(self.recent.remove(0).entries);
+        }
+    }
+
+    /// Affiche un onglet qui vient de changer d'adresse : son contenu deja
+    /// connu s'il y en a un, relu dans tous les cas.
+    fn open_tab(&mut self, i: usize) {
+        let filter = self.filter();
+        let t = &self.tabs[i];
+        let known = self.recent.iter().find(|r| r.loc == t.loc && r.spec == t.spec && r.filter == filter).map(|r| (r.entries.clone(), r.view.clone()));
+        let Some((entries, view)) = known else { return self.load(i, false) };
+        self.load(i, true);
+        let (tab, job, expect) = (self.tabs[i].id, self.tabs[i].job, self.tabs[i].expect.clone());
+        self.event(Ev::Listed { tab, job, entries, view, fin: true });
+        // La vraie lecture est en route ; ce qu'on attend y est peut-etre.
+        let t = &mut self.tabs[i];
+        t.busy = true;
+        if t.sel.is_empty() {
+            t.expect = expect;
+        }
+    }
+
+    /// Relit les onglets visibles dont le contenu a change. Un dossier long a
+    /// lire et sans cesse modifie n'est pas relu en boucle.
+    fn freshen(&mut self) {
+        let shown = self.panes.map_or([self.tab().id; 2], |p| p.0);
+        for i in 0..self.tabs.len() {
+            let t = &self.tabs[i];
+            if !t.stale || t.busy || !shown.contains(&t.id) {
+                continue;
+            }
+            let wait = (t.cost * 4).min(Duration::from_secs(10)).saturating_sub(t.ready_at.elapsed());
+            if wait.is_zero() { self.load(i, true) } else { self.ctx.request_repaint_after(wait) }
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -682,8 +786,12 @@ impl App {
             self.icons.forget(&d);
         }
         self.sizes.forget();
+        // Actualisation demandee : on refait aussi la surveillance.
+        self.tab_mut().watched = None;
         self.load(i, true);
-        self.load_quick();
+        if self.tab().loc != Loc::Home {
+            self.load_quick();
+        }
         self.load_drives();
     }
 
@@ -692,35 +800,44 @@ impl App {
         self.next += 1;
         let job = self.next;
         let filter = self.filter();
-        let (known, misc, types) = (self.known.clone(), self.misc.clone(), self.icons.types.clone());
+        let (known, misc, net, types, quick) = (self.known.clone(), self.misc.clone(), self.net.clone(), self.icons.types.clone(), self.quick.clone());
         let Some(t) = self.tabs.get_mut(i) else { return };
         t.cancel.cancel();
         t.cancel = Cancel::default();
         t.job = job;
-        t.dirty = false;
+        t.stale = false;
+        t.busy = true;
+        t.began = Instant::now();
         if !keep {
             t.state = Load::Loading(Instant::now());
         }
         let (id, loc, spec, cancel, search) = (t.id, t.loc.clone(), t.spec, t.cancel.clone(), t.search.clone());
-        t.watching.cancel();
-        t.watching = Cancel::default();
         let open = if self.set.tree && spec.mode == Mode::Details && search.is_none() { t.open.clone() } else { HashSet::new() };
-        for d in open.iter().take(40) {
-            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-            fs::watch(d.clone(), t.watching.clone(), move || {
-                let _ = tx.send(Ev::Changed { tab: id, job });
-                ctx.request_repaint();
-            });
+        // La surveillance survit aux relectures : aucun changement ne passe entre deux.
+        let want = loc.dir().filter(|_| search.is_none()).map(|d| (d.to_path_buf(), open.clone()));
+        let mut watch: Vec<PathBuf> = vec![];
+        if !keep || t.watched != want || t.watching.is() {
+            t.watching.cancel();
+            t.watching = Cancel::default();
+            t.watch = job;
+            if let Some((d, o)) = &want {
+                watch.push(d.clone());
+                watch.extend(o.iter().take(40).cloned());
+            }
+            t.watched = want;
         }
+        let (watching, watch_id, sender, ctx) = (t.watching.clone(), t.watch, self.tx.clone(), self.ctx.clone());
         let sizes = if self.set.folder_sizes { self.sizes.table() } else { HashMap::new() };
-        if let (Loc::Dir(d), None) = (&loc, &search) {
-            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-            fs::watch(d.clone(), t.watching.clone(), move || {
-                let _ = tx.send(Ev::Changed { tab: id, job });
-                ctx.request_repaint();
-            });
-        }
-        self.bg(move |tx| {
+        let started = self.bg(move |tx| {
+            let body = || {
+            // Avant la lecture : ce qui change pendant celle-ci sera signale.
+            for d in watch {
+                let (tx, ctx) = (sender.clone(), ctx.clone());
+                fs::watch(d, watching.clone(), move || {
+                    let _ = tx.send(Ev::Changed { tab: id, watch: watch_id });
+                    ctx.request_repaint();
+                });
+            }
             let ty = |e: &Entry| type_name(&types, e);
             let send = |mut e: Vec<Entry>, fin: bool| {
                 put_sizes(&mut e, &sizes);
@@ -743,14 +860,28 @@ impl App {
                     send(d.iter().map(drive_entry).collect(), true);
                     tx(Ev::Drives(d));
                 }
-                Loc::Network => send(shell_enum(&misc, CLSID_NETWORK, 25).iter().map(|i| shell_entry(i, 0)).collect(), true),
+                Loc::Network => send(shell_enum(&net, CLSID_NETWORK, 25).iter().map(|i| shell_entry(i, 0)).collect(), true),
                 Loc::Home => {
-                    let q = shell_enum(&misc, CLSID_QUICK, 10);
-                    let mut v: Vec<Entry> = q.iter().filter(|i| i.folder).map(|i| shell_entry(i, 1)).collect();
-                    v.extend(q.iter().filter(|i| !i.folder).map(|i| shell_entry(i, 2)));
-                    send(v.clone(), false);
+                    let list = |q: &[ShellItem]| {
+                        let mut v: Vec<Entry> = q.iter().filter(|i| i.folder).map(|i| shell_entry(i, 1)).collect();
+                        v.extend(q.iter().filter(|i| !i.folder).map(|i| shell_entry(i, 2)));
+                        v
+                    };
+                    if !quick.is_empty() && !keep {
+                        send(list(&quick), false);
+                    }
+                    let mut q = shell_enum(&misc, CLSID_QUICK, 10);
+                    if q.is_empty() {
+                        q = quick;
+                    }
+                    let mut v = list(&q);
+                    tx(Ev::Quick(q));
+                    if !keep {
+                        send(v.clone(), false);
+                    }
                     // Dates et tailles ensuite : un fichier recent peut etre sur un partage lent.
-                    for e in v.iter_mut().filter(|e| e.section == 2) {
+                    // Ceux d'un serveur restent sans date : afficher l'Accueil ne contacte personne.
+                    for e in v.iter_mut().filter(|e| e.section == 2 && !crate::shell::secure::is_remote(&e.path)) {
                         if let Ok(m) = std::fs::metadata(&e.path) {
                             let n = Entry::from_meta(e.path.clone(), e.name.clone(), &m);
                             *e = Entry { section: 2, ..n };
@@ -775,20 +906,32 @@ impl App {
                     Err(e) => {
                         // Racine d'un serveur (\\srv) : seul le Shell sait la lister.
                         if p.to_string_lossy().starts_with("\\\\") {
-                            let v = shell_enum(&misc, &p.to_string_lossy(), 20);
+                            let v = shell_enum(&net, &p.to_string_lossy(), 20);
                             if !v.is_empty() {
                                 return send(v.iter().map(|i| shell_entry(i, 0)).collect(), true);
                             }
                         }
+                        if p.is_file() {
+                            let to = p.parent().map_or(Loc::ThisPc, |d| Loc::Dir(d.into()));
+                            return tx(Ev::Gone { tab: id, job, to, pick: vec![p.clone()] });
+                        }
                         if keep && e.kind() == std::io::ErrorKind::NotFound {
                             let up = p.ancestors().skip(1).find(|a| a.is_dir()).map(|a| Loc::Dir(a.into()));
-                            return tx(Ev::Gone { tab: id, job, to: up.unwrap_or(Loc::ThisPc) });
+                            return tx(Ev::Gone { tab: id, job, to: up.unwrap_or(Loc::ThisPc), pick: vec![] });
                         }
                         tx(Ev::Failed { tab: id, job, msg: describe(p, &e) });
                     }
                 },
             }
+            };
+            // Sans reponse, l'onglet resterait sur « Chargement… » pour toujours.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
+                tx(Ev::Failed { tab: id, job, msg: "Une erreur interne a interrompu la lecture. Appuyez sur F5 pour réessayer.".into() });
+            }
         });
+        if !started {
+            self.event(Ev::Failed { tab: id, job, msg: "Ressources système insuffisantes. Appuyez sur F5 pour réessayer.".into() });
+        }
     }
 
     pub fn filter(&self) -> Filter {
@@ -893,17 +1036,15 @@ impl App {
                     {
                         t.rename = Some(Renaming { id, text: t.entries[id as usize].name.clone(), started: false, others: vec![] });
                     }
-                } else if !fin || t.expect_rename {
+                } else if !fin || t.stale || t.expect_rename {
                     t.expect = expect;
                 }
                 if fin {
                     t.state = Load::Ready;
-                    let dirty = t.dirty;
+                    t.settled();
                     self.want_sizes(i);
-                    if dirty {
-                        self.load(i, true);
-                    }
                 }
+                discard(old);
             }
             Ev::Failed { tab, job, msg } => {
                 if let Some(i) = self.by_id(tab).filter(|i| self.tabs[*i].job == job) {
@@ -913,12 +1054,22 @@ impl App {
                     t.sel.clear();
                     t.rename = None;
                     t.state = Load::Failed(msg);
+                    t.watched = None;
+                    t.settled();
                 }
             }
-            Ev::Gone { tab, job, to } => {
+            Ev::Gone { tab, job, to, pick } => {
                 if let Some(i) = self.by_id(tab).filter(|i| self.tabs[*i].job == job) {
                     let was = std::mem::replace(&mut self.active, i);
-                    self.go(to);
+                    self.recent.retain(|r| r.loc != self.tabs[i].loc);
+                    let t = &mut self.tabs[i];
+                    t.settled();
+                    // Revenir en arriere ne doit pas y retomber.
+                    if let Some(h) = t.hist.get_mut(t.at) {
+                        *h = Hist { loc: to, scroll: Vec2::ZERO, sel: pick };
+                    }
+                    t.state = Load::Loading(Instant::now());
+                    self.show_hist();
                     self.active = was;
                 }
             }
@@ -930,10 +1081,10 @@ impl App {
                     }
                 }
             }
-            Ev::Changed { tab, job } => {
+            Ev::Changed { tab, watch } => {
                 self.sizes.touch();
-                if let Some(i) = self.by_id(tab).filter(|i| self.tabs[*i].job == job) {
-                    if matches!(self.tabs[i].state, Load::Loading(_)) { self.tabs[i].dirty = true } else { self.load(i, true) }
+                if let Some(i) = self.by_id(tab).filter(|i| self.tabs[*i].watch == watch) {
+                    self.tabs[i].stale = true;
                 }
             }
             Ev::Kids { key, kids } => {
@@ -1027,8 +1178,10 @@ impl App {
         // La surveillance couvre les dossiers locaux ; ceci couvre le reste.
         if !matches!(what, What::Open | What::Quiet) {
             for i in 0..self.tabs.len() {
-                if self.tabs[i].loc.dir().is_some() && matches!(self.tabs[i].state, Load::Ready) {
-                    self.load(i, true);
+                let t = &mut self.tabs[i];
+                if t.loc.dir().is_some() && matches!(t.state, Load::Ready) {
+                    t.stale = true;
+                    t.cost = Duration::ZERO;
                 }
             }
         }
@@ -1362,8 +1515,10 @@ impl App {
 
     /// Les elements selectionnes peuvent-ils etre renommes ou supprimes ?
     pub fn can_modify(&self) -> bool {
-        let s = self.tab().selected();
-        !s.is_empty() && s.iter().all(|e| e.drive.is_none() && e.section != 1) && !matches!(self.tab().loc, Loc::Network | Loc::ThisPc)
+        let t = self.tab();
+        // Appele a chaque image : ni tri ni copie de la selection.
+        let mut s = t.chosen().peekable();
+        s.peek().is_some() && s.all(|e| e.drive.is_none() && e.section != 1) && !matches!(t.loc, Loc::Network | Loc::ThisPc)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1480,13 +1635,19 @@ impl App {
     fn pack(&mut self, note: &str, out: PathBuf, job: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
         self.toast(note);
         let tab = self.tab().id;
-        self.bg(move |tx| {
-            let r = match job(&out) {
+        PACKING.fetch_add(1, Relaxed);
+        let started = self.bg(move |tx| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&out))).unwrap_or_else(|_| Err("Une erreur interne a interrompu l'opération.".into()));
+            PACKING.fetch_sub(1, Relaxed);
+            let r = match r {
                 Ok(()) => OpResult { ok: true, done: vec![(String::new(), Some(out.to_string_lossy().into()))], ..Default::default() },
                 Err(e) => OpResult { error: Some(e), ..Default::default() },
             };
             tx(Ev::Op { tab, what: What::New, r });
         });
+        if !started {
+            PACKING.fetch_sub(1, Relaxed);
+        }
     }
 
     fn zip(&mut self) {
@@ -1528,6 +1689,9 @@ impl App {
         }
         let i = self.active;
         self.search_due = None;
+        if self.tab().search.is_none() {
+            self.keep_recent();
+        }
         let t = self.tab_mut();
         // Saisie en cours : les resultats precedents restent jusqu'aux suivants.
         let again = t.search.replace(q).is_some();
@@ -1964,6 +2128,7 @@ impl App {
             self.act(a);
             ctx.request_repaint();
         }
+        self.freshen();
         self.finish_drag();
         self.persist();
     }
@@ -2010,7 +2175,11 @@ impl App {
             self.save_at = None;
             self.saved = self.set.clone();
             let s = self.saved.clone();
-            if self.closing { s.save() } else { self.bg(move |_| s.save()) }
+            if self.closing {
+                s.save();
+            } else {
+                self.bg(move |_| s.save());
+            }
         }
     }
 
@@ -2053,9 +2222,16 @@ pub fn drop_copies(paths: &[PathBuf], dest: &Path, m: Modifiers) -> bool {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         FRAME.fetch_add(1, Relaxed);
+        #[cfg(feature = "uitest")]
+        let begun = Instant::now();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui)));
         if r.is_err() {
             self.recover();
+        }
+        #[cfg(feature = "uitest")]
+        {
+            let (shown, listed) = (!self.tab().view.order.is_empty(), matches!(self.tab().state, Load::Ready));
+            self.script.perf.frame(begun.elapsed(), shown, listed, self.icons.pending());
         }
         #[cfg(feature = "uitest")]
         if let Some(a) = self.script.step(&self.ctx.clone()) {
@@ -2082,7 +2258,17 @@ impl eframe::App for App {
     }
 }
 
+/// Archives en cours d'ecriture.
+static PACKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 // ---------------------------------------------------------------- outils
+
+/// Liberer des dizaines de milliers d'elements prend le temps d'une image.
+fn discard(e: Arc<Vec<Entry>>) {
+    if e.len() > 5000 {
+        let _ = std::thread::Builder::new().spawn(move || drop(e));
+    }
+}
 
 fn strings(p: &[PathBuf]) -> Vec<String> {
     p.iter().map(|p| p.to_string_lossy().into_owned()).collect()

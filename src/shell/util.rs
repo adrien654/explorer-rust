@@ -73,6 +73,12 @@ pub fn sort_key(s: &str) -> Vec<u8> {
     }
     let flags = LCMAP_SORTKEY | SORT_DIGITSASNUMBERS.0 | NORM_IGNORECASE.0 | SORT_STRINGSORT.0;
     unsafe {
+        // Un seul appel suffit a presque tous les noms.
+        let mut small = [0u16; 1024];
+        let n = LCMapStringEx(PCWSTR::null(), flags, &w, Some(&mut small), None, None, LPARAM(0));
+        if n > 0 {
+            return small.iter().flat_map(|u| u.to_le_bytes()).take(n as usize).collect();
+        }
         let n = LCMapStringEx(PCWSTR::null(), flags, &w, None, None, None, LPARAM(0));
         if n > 0 {
             // Pour LCMAP_SORTKEY la taille est en octets, pas en caracteres.
@@ -161,6 +167,19 @@ fn drive_info(root: &str) -> DriveInfo {
     }
 }
 
+/// Ce chemin mene-t-il a un serveur, lecteurs reseau compris ? Repond sans
+/// contacter personne.
+pub fn on_network(path: &str) -> bool {
+    use std::path::{Component, Path, Prefix};
+    match Path::new(path).components().next() {
+        Some(Component::Prefix(x)) => match x.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => unsafe { GetDriveTypeW(&HSTRING::from(format!("{}:\\", d as char))) == 4 },
+            _ => true,
+        },
+        _ => path.starts_with("\\\\"),
+    }
+}
+
 fn default_label(kind: u32) -> &'static str {
     match kind {
         2 => "Lecteur USB",
@@ -232,6 +251,12 @@ mod tests {
         assert_eq!(format_date(0), "");
         assert_eq!(format_date(u64::MAX), "", "date invalide sans panique");
         assert!(format_date(now_filetime()).contains('/'));
+    }
+
+    #[test]
+    fn network_paths() {
+        assert!(on_network(r"\\srv\partage\a.png") && on_network(r"\\srv"));
+        assert!(!on_network(r"C:\Windows") && !on_network("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") && !on_network(""));
     }
 
     #[test]

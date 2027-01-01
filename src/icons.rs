@@ -3,6 +3,7 @@
 use crate::fs::*;
 use crate::shell::host::*;
 use crate::shell::proto::Req;
+use crate::shell::util::on_network;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,7 +23,8 @@ pub enum Id {
 enum State {
     Pending(Arc<AtomicU64>),
     Ready(TextureHandle, Arc<AtomicU64>),
-    Failed,
+    /// Sans image ; derniere fois ou on l'a voulue.
+    Failed(u64),
 }
 
 /// Libelle de type par extension ("" = dossier), partage avec les fils de tri.
@@ -32,7 +34,11 @@ pub struct Icons {
     ctx: egui::Context,
     map: HashMap<Id, State>,
     icons: Pool<Id>,
+    /// A part : un programme a l'icone piegee ne retarde pas les autres.
+    kinds: Pool<Id>,
     thumbs: Pool<Id>,
+    /// Tout ce qui est sur un serveur : s'il est muet, lui seul attend.
+    far: Pool<Id>,
     rx: Receiver<Done<Id>>,
     pub types: Types,
     /// Noms localises (« Utilisateurs » pour C:\Users).
@@ -55,8 +61,10 @@ impl Icons {
         Icons {
             ctx: ctx.clone(),
             map: HashMap::new(),
-            icons: Pool::new(1, Duration::from_secs(6), sink.clone()),
-            thumbs: Pool::new(2, Duration::from_secs(12), sink),
+            icons: Pool::new(1, Duration::from_secs(6), Some(Kind::Files), sink.clone()),
+            kinds: Pool::new(1, Duration::from_secs(6), Some(Kind::Types), sink.clone()),
+            thumbs: Pool::new(2, Duration::from_secs(12), None, sink.clone()),
+            far: Pool::new(2, Duration::from_secs(12), None, sink),
             rx,
             types: Default::default(),
             names: HashMap::new(),
@@ -64,16 +72,16 @@ impl Icons {
     }
 
     pub fn poll(&mut self) {
-        let mut budget = 64; // televersements par image : garde le defilement fluide
-        while budget > 0 {
+        // Temps borne par image : garde le defilement fluide.
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(5) {
             let Ok(d) = self.rx.try_recv() else { return };
-            budget -= 1;
             match d {
-                Done::Dropped(id) => {
+                Done::Dropped(id) | Done::Lost(id) => {
                     self.map.remove(&id);
                 }
                 Done::Failed(id) => {
-                    self.map.insert(id, State::Failed);
+                    self.map.insert(id, State::Failed(FRAME.load(Relaxed)));
                 }
                 Done::Ok(id, r, data) => {
                     if let Some(t) = r.type_name {
@@ -94,7 +102,7 @@ impl Icons {
                     }
                     let size = [r.w as usize, r.h as usize];
                     if size[0] * size[1] * 4 != data.len() || data.is_empty() {
-                        self.map.insert(id, State::Failed);
+                        self.map.insert(id, State::Failed(FRAME.load(Relaxed)));
                         continue;
                     }
                     let img = ColorImage::from_rgba_premultiplied(size, &data);
@@ -106,6 +114,11 @@ impl Icons {
         self.ctx.request_repaint();
     }
 
+    #[cfg(feature = "uitest")]
+    pub fn pending(&self) -> usize {
+        self.map.values().filter(|s| matches!(s, State::Pending(_))).count()
+    }
+
     /// A appeler une fois par image.
     pub fn trim(&mut self) {
         if self.map.len() <= MAX_TEXTURES {
@@ -115,7 +128,8 @@ impl Icons {
         self.map.retain(|_, s| match s {
             State::Ready(_, seen) => seen.load(Relaxed) + 120 > now,
             State::Pending(_) => true,
-            State::Failed => false,
+            // L'oublier alors qu'il est a l'ecran le ferait redemander sans fin.
+            State::Failed(seen) => *seen + 120 > now,
         });
     }
 
@@ -126,7 +140,7 @@ impl Icons {
 
     fn get(&mut self, id: Id, make: impl FnOnce() -> Req) -> Option<TextureHandle> {
         let now = FRAME.load(Relaxed);
-        match self.map.get(&id) {
+        match self.map.get_mut(&id) {
             Some(State::Ready(t, seen)) => {
                 seen.store(now, Relaxed);
                 Some(t.clone())
@@ -135,11 +149,19 @@ impl Icons {
                 w.store(now, Relaxed);
                 None
             }
-            Some(State::Failed) => None,
+            Some(State::Failed(seen)) => {
+                *seen = now;
+                None
+            }
             None => {
                 let w = Arc::new(AtomicU64::new(now));
                 self.map.insert(id.clone(), State::Pending(w.clone()));
-                let pool = if matches!(id, Id::Thumb(..)) { &self.thumbs } else { &self.icons };
+                let pool = match &id {
+                    Id::Path(p, _) | Id::Thumb(p, ..) if on_network(p) => &self.far,
+                    Id::Thumb(..) => &self.thumbs,
+                    Id::Ext(..) => &self.kinds,
+                    _ => &self.icons,
+                };
                 pool.push(Job { key: id, req: make(), wanted: Some(w) });
                 None
             }
@@ -157,7 +179,9 @@ impl Icons {
     /// Icone d'un element ; miniature en priorite si `thumb`.
     pub fn entry(&mut self, e: &Entry, px: u32, thumb: bool) -> Option<(TextureHandle, bool)> {
         let p = e.path.to_string_lossy();
-        if thumb && e.drive.is_none() {
+        // Accueil : montrer un element recent ne doit pas contacter son serveur.
+        let far = e.section != 0 && crate::shell::secure::is_remote(&e.path);
+        if thumb && e.drive.is_none() && !far {
             let (size, cache_only) = (px, e.is_cloud_only());
             let t = self.get(Id::Thumb(p.to_string(), e.modified, px), || Req::Thumb { path: p.to_string(), size, cache_only });
             if let Some(t) = t {
@@ -169,10 +193,10 @@ impl Icons {
         } else if e.is_dir {
             // Seuls les dossiers « lecture seule » ou « systeme » peuvent avoir
             // une icone personnalisee (desktop.ini).
-            if e.attrs & (A_READONLY | A_SYSTEM) != 0 || e.section != 0 { self.path(&p, px) } else { None }.or_else(|| self.folder(px))
+            if !far && (e.attrs & (A_READONLY | A_SYSTEM) != 0 || e.section != 0) { self.path(&p, px) } else { None }.or_else(|| self.folder(px))
         } else {
             let ext = e.ext().to_lowercase();
-            if matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "cur" | "ani" | "scr" | "cpl") {
+            if !far && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "cur" | "ani" | "scr" | "cpl") {
                 self.get(Id::Path(p.to_string(), px), || Req::Icon { path: p.to_string(), size: px, dir: false })
             } else {
                 self.get(Id::Ext(ext.clone(), px), || Req::Ext { ext, size: px })

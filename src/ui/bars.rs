@@ -504,7 +504,7 @@ impl App {
         let w = r.width();
         let (writable, any, modify) = (self.tab().dir().is_some(), !self.tab().sel.is_empty(), self.can_modify());
         let paste = writable && clipboard::has_files();
-        let files = any && self.tab().selected().iter().all(|e| !e.is_dir);
+        let files = any && self.tab().chosen().all(|e| !e.is_dir);
         let below = |b: Rect| b.left_bottom() + vec2(0.0, 4.0);
 
         // Tres etroit : sans libelles, pour garder « Voir plus » a l'ecran.
@@ -549,8 +549,7 @@ impl App {
         }
         x = b.right() + 4.0;
         p.vline(x, cy - 16.0..=cy + 16.0, Stroke::new(1.0, t.line));
-        let sel = self.tab().selected();
-        let zip = sel.len() == 1 && is_archive(sel[0]);
+        let zip = self.tab().sel.len() == 1 && self.tab().chosen().next().is_some_and(is_archive);
         if zip && w > 930.0 {
             let b = rect(x + 6.0, cy - 19.0, x + 118.0, cy + 19.0);
             if self.labeled(ui, b, Ic::G(gl::ZIP), "Extraire tout", false, true) {

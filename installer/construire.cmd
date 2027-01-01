@@ -9,6 +9,8 @@ if not defined CH set "CH=%USERPROFILE%\.cargo"
 set FLAGS=--config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=%CH%=cargo','--remap-path-prefix=%CD%=explorateur-rs','-Clink-arg=/PDBALTPATH:%%_PDB%%']"
 cargo build --release %FLAGS% || exit /b 1
 cd installer
+rem Cargo compare des dates : il garderait un ancien explorateur dans le setup.
+cargo clean --release -p installateur || exit /b 1
 cargo build --release --bin desinstaller %FLAGS% || exit /b 1
 cargo build --release --bin setup %FLAGS% || exit /b 1
 cd ..

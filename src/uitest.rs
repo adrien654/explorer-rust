@@ -6,7 +6,56 @@ use eframe::egui::*;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
+/// Mesures d'un scenario : delais d'affichage et duree des images.
+#[derive(Default)]
+pub struct Perf {
+    label: String,
+    start: Option<Instant>,
+    frames: Vec<f32>,
+    shown: Option<f32>,
+    listed: Option<f32>,
+    icons: Option<f32>,
+}
+
+impl Perf {
+    pub fn begin(&mut self, label: &str, ago: Duration) {
+        *self = Perf { label: label.into(), start: Instant::now().checked_sub(ago), ..Default::default() };
+    }
+    pub fn frame(&mut self, took: Duration, shown: bool, listed: bool, pending: usize) {
+        let Some(s) = self.start else { return };
+        let at = s.elapsed().as_secs_f32() * 1000.0;
+        self.frames.push(took.as_secs_f32() * 1000.0);
+        if shown {
+            self.shown.get_or_insert(at);
+        }
+        if listed {
+            self.listed.get_or_insert(at);
+            if pending == 0 {
+                self.icons.get_or_insert(at);
+            }
+        }
+    }
+    pub fn end(&mut self) {
+        self.start = None;
+        self.frames.sort_by(f32::total_cmp);
+        let n = self.frames.len();
+        let q = |k: f32| self.frames.get(((n as f32 * k) as usize).min(n.saturating_sub(1))).copied().unwrap_or(0.0);
+        let o = |x: Option<f32>| x.map_or("-".into(), |x| format!("{x:.0}"));
+        crate::log::write(&format!("PERF {} visible={} complet={} icones={} images={n} med={:.1} p99={:.1} max={:.1}", self.label, o(self.shown), o(self.listed), o(self.icons), q(0.5), q(0.99), q(1.0)));
+    }
+}
+
+/// Temps ecoule depuis la creation du processus.
+pub fn process_age() -> Duration {
+    use windows::Win32::{Foundation::FILETIME, System::Threading::*};
+    let (mut c, mut a, mut b, mut d) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let _ = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut a, &mut b, &mut d) };
+    let t = (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64;
+    Duration::from_nanos(crate::shell::util::now_filetime().saturating_sub(t) * 100)
+}
+
 pub struct Script {
+    pub perf: Perf,
     lines: std::collections::VecDeque<String>,
     wait: Instant,
     pos: Pos2,
@@ -19,7 +68,10 @@ pub struct Script {
 impl Script {
     pub fn load() -> Self {
         let s = std::env::var_os("EXPLORER_RS_SCRIPT").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let mut perf = Perf::default();
+        perf.begin("demarrage", process_age());
         Script {
+            perf,
             lines: s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
             wait: Instant::now() + Duration::from_millis(1500),
             pos: pos2(0.0, 0.0),
@@ -109,6 +161,16 @@ impl Script {
                 chrome::KEYS.fetch_or(k, Relaxed);
             }
             "size" => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(nums[0], nums[1]))),
+            // « timed nom commande » : mesure a partir de cette commande.
+            "timed" => {
+                let (label, cmd) = arg.split_once(' ').unwrap_or((arg, "wait 0"));
+                self.perf.begin(label, Duration::ZERO);
+                self.lines.push_front(cmd.into());
+                self.wait = Instant::now();
+                return self.step(ctx);
+            }
+            "end" => self.perf.end(),
+            "back" => return Some(Act::Back),
             "go" => return Some(Act::Go(crate::loc::Loc::from_key(arg))),
             "tab" => return Some(Act::Tab(crate::loc::Loc::from_key(arg))),
             "undo" => return Some(Act::Undo),

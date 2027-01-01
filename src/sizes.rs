@@ -2,7 +2,7 @@
 use crate::fs::{A_REPARSE, Cancel};
 use crate::shell::secure::is_remote;
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -21,6 +21,7 @@ struct Known {
 struct State {
     /// Pile : la derniere demande (le haut de la liste) passe d'abord.
     todo: Vec<PathBuf>,
+    queued: HashSet<PathBuf>,
     running: HashMap<PathBuf, Cancel>,
     known: HashMap<PathBuf, Known>,
 }
@@ -60,7 +61,7 @@ impl Sizes {
         let mut s = self.sh.lock();
         let k = s.known.get(p).copied();
         let fresh = k.is_some_and(|k| k.done && !(k.stale && k.at.elapsed() > RETRY));
-        if !fresh && !s.running.contains_key(p) && !s.todo.iter().any(|q| q == p) {
+        if !fresh && !s.running.contains_key(p) && s.queued.insert(p.into()) {
             s.todo.push(p.into());
             self.sh.wake.notify_one();
             if !self.started {
@@ -87,6 +88,7 @@ impl Sizes {
     pub fn keep_only(&self, shown: impl Fn(&Path) -> bool) {
         let mut s = self.sh.lock();
         s.todo.retain(|p| shown(p));
+        s.queued = s.todo.iter().cloned().collect();
         s.running.iter().filter(|(p, _)| !shown(p)).for_each(|(_, c)| c.cancel());
         if s.known.len() > 50_000 {
             s.known.retain(|p, _| shown(p));
@@ -110,6 +112,7 @@ fn run(sh: &Shared, ctx: &egui::Context) {
             loop {
                 if let Some(d) = s.todo.pop() {
                     let c = Cancel::default();
+                    s.queued.remove(&d);
                     s.running.insert(d.clone(), c.clone());
                     break (d, c);
                 }

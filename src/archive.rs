@@ -1,7 +1,7 @@
 //! Compression et extraction par le `tar.exe` de Windows, dans son propre
 //! processus. L'archive est supposee hostile.
 use crate::shell::host::CREATE_NO_WINDOW;
-use crate::shell::secure::system32;
+use crate::shell::secure::{Jail, system32};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
@@ -31,6 +31,18 @@ fn tar(args: Vec<OsString>, cwd: &Path) -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| e.to_string())?;
+    // Aucun programme lance par une archive piegee, et rien ne lui survit.
+    use std::os::windows::io::AsRawHandle;
+    let _jail = match Jail::around(windows::Win32::Foundation::HANDLE(child.as_raw_handle())) {
+        Ok(j) => j,
+        // Deja termine : il n'y a plus rien a enfermer.
+        Err(e) if !matches!(child.try_wait(), Ok(Some(_))) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.message());
+        }
+        Err(_) => return if child.wait().is_ok_and(|s| s.success()) { Ok(()) } else { Err("Archive illisible.".into()) },
+    };
     let err = child.stderr.take();
     let log = std::thread::spawn(move || {
         let mut v = Vec::new();

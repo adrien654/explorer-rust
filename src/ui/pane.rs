@@ -15,7 +15,7 @@ const PREVIEW_BYTES: u64 = 64 * 1024;
 impl App {
     pub fn details_pane(&mut self, ui: &mut Ui, r: Rect) {
         let t = self.t;
-        let sel: Vec<Entry> = self.tab().selected().into_iter().take(2).cloned().collect();
+        let sel: Vec<Entry> = self.tab().chosen().take(2).cloned().collect();
         let count = self.tab().sel.len();
         let mut c = ui.new_child(UiBuilder::new().max_rect(r.shrink(16.0)).id_salt("pane"));
         c.set_clip_rect(r);
