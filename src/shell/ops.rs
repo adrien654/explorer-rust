@@ -30,6 +30,8 @@ pub enum Op {
     /// Programme connu (cmd, wt...) ou adresse http(s).
     Run { file: String, dir: String },
     OpenWith { path: String },
+    /// Setup deja controle : installe sans question, apres l'accord de Windows.
+    Setup { path: String, owner: isize },
     /// Commande nommee du menu contextuel (properties, pintohome...).
     Verb { paths: Vec<String>, verb: String },
     /// Menu contextuel classique complet, en coordonnees ecran.
@@ -141,6 +143,7 @@ fn execute(op: Op) -> OpResult {
     let r = match op {
         Op::Open { path } => open(&path),
         Op::Run { file, dir } => run_program(&file, &dir),
+        Op::Setup { path, owner } => run_setup(&path, owner, windows::core::w!("runas")),
         Op::OpenWith { path } => unsafe {
             let h = HSTRING::from(path);
             let info = OPENASINFO { pcszFile: PCWSTR(h.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
@@ -417,6 +420,32 @@ fn run_program(file: &str, dir: &str) -> windows::core::Result<OpResult> {
     execute_info(&mut i)
 }
 
+/// Lance le setup et attend son verdict.
+fn run_setup(path: &str, owner: isize, verb: PCWSTR) -> windows::core::Result<OpResult> {
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    check_exact(path)?;
+    let f = HSTRING::from(path);
+    let mut i = SHELLEXECUTEINFOW {
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND(owner as *mut _),
+        lpVerb: verb,
+        lpFile: PCWSTR(f.as_ptr()),
+        lpParameters: windows::core::w!("/S"),
+        ..Default::default()
+    };
+    execute_info(&mut i)?;
+    let mut code = 1;
+    unsafe {
+        if !i.hProcess.is_invalid() {
+            WaitForSingleObject(i.hProcess, INFINITE);
+            let _ = GetExitCodeProcess(i.hProcess, &mut code);
+            let _ = CloseHandle(i.hProcess);
+        }
+    }
+    Ok(if code == 0 { OpResult { ok: true, ..Default::default() } } else { OpResult::err("L'installation a échoué ; votre version actuelle reste en place.") })
+}
+
 /// Ouvre l'element par son identite dans le Shell et non par son nom : Windows
 /// completerait un nom sans extension et lancerait « rapport.exe ».
 fn open_item(path: &str) -> windows::core::Result<()> {
@@ -446,5 +475,20 @@ fn execute_info(i: &mut SHELLEXECUTEINFOW) -> windows::core::Result<OpResult> {
         // Windows a deja affiche le message d'erreur a l'utilisateur.
         Err(e) if e.code().0 as u32 == 0x8007_0483 => Ok(OpResult { ok: true, ..Default::default() }),
         r => r.map(|_| OpResult { ok: true, ..Default::default() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sans droits eleves ici : seul le verdict du setup est essaye.
+    #[test]
+    fn setup_verdict() {
+        let run = |p: &Path| run_setup(&p.to_string_lossy(), 0, windows::core::w!("open")).unwrap();
+        // « /S » ne designe aucun test : ce programme finit par 0.
+        assert!(run(&std::env::current_exe().unwrap()).ok);
+        let bad = run(&system32().join("where.exe"));
+        assert!(!bad.ok && !bad.aborted && bad.error.is_some());
     }
 }

@@ -35,6 +35,7 @@ Dix thèmes ; celui de Windows 11 est le choix par défaut et suit le mode clair
 | Taille des dossiers | non | Calculée en arrière-plan, dossiers locaux seulement ; permet aussi de trier |
 | Recherche instantanée | oui | Pendant la saisie ; sur un partage réseau, il faut valider par Entrée |
 | Masquer les fichiers « .nom » | non | Traités comme des éléments masqués |
+| Mise à jour | | Bouton en haut du panneau : cherche la dernière version, l'installe, puis rouvre vos onglets |
 | Explorateur par défaut | non | Version installée seulement ; voir ci-dessous |
 
 « Explorateur par défaut » ouvre ici les dossiers, les lecteurs et Win+E, pour votre compte
@@ -71,12 +72,16 @@ logiciels (aperçus, icônes, menus) : si l'une tombe, tout tombe. Ici :
 | Fichier venu d'Internet | Avertissement de Windows conservé, marque recopiée sur les fichiers extraits |
 | `photo.jpg.exe`, caractères qui inversent le nom | Extension toujours affichée, confirmation avant ouverture |
 | Faux `cmd.exe` ou fausse DLL dans le dossier affiché | Programmes et DLL pris dans System32 seulement |
+| Fausse mise à jour | Setup pris en HTTPS sur la page GitHub du projet, empreinte SHA-256 contrôlée, fichier verrouillé jusqu'à la fin de l'installation, jamais de retour à une version plus ancienne |
 | Remplacement du programme | Program Files n'est modifiable que par un administrateur |
 | Programme par défaut détourné | L'option n'accepte que la version de Program Files et n'écrit que dans votre compte |
 | Dossier ouvert par un programme administrateur | Rouvert sans droits élevés |
 
 Limite : le menu classique et les propriétés chargent les extensions des autres logiciels avec
 vos droits, comme l'Explorateur de Windows, mais dans un processus à part.
+Le setup n'est pas signé : la confiance dans une mise à jour repose sur le compte GitHub du projet.
+
+Le programme ne contacte Internet que si vous cliquez sur « Mettre à jour ».
 
 ## Code
 
@@ -87,6 +92,7 @@ vos droits, comme l'Explorateur de Windows, mais dans un processus à part.
 - `src/shell/secure.rs`, `src/archive.rs` : cloisonnement, fichiers piégés, archives
 - `src/sizes.rs` : taille des dossiers
 - `installer/` : installateur et désinstalleur
+- `src/update.rs` : mise à jour
 - `src/supervisor.rs` : relance après un arrêt brutal
 
 ## Tests

@@ -13,6 +13,7 @@ use crate::shell::{assoc, chrome, clipboard, dragout};
 use crate::ui::layout::Layout;
 use crate::ui::menu::*;
 use crate::ui::theme::{self, Ic, Theme, gl};
+use crate::update::{self, Update};
 use eframe::egui::{self, *};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use std::collections::{HashMap, HashSet};
@@ -72,6 +73,8 @@ pub enum Act {
     Set(Opt),
     /// Devenir (ou non) l'explorateur par defaut.
     Default,
+    /// Chercher une nouvelle version, ou installer celle qui est trouvee.
+    Update,
     /// Deplier ou replier un dossier de la liste.
     Expand(PathBuf),
     OtherPane,
@@ -113,6 +116,9 @@ pub enum Ev {
     Clip { files: Vec<String>, cut: bool, dest: PathBuf },
     Preview { path: PathBuf, text: Option<String> },
     Toast(String),
+    Update(Update),
+    /// Nouvelle version en place : on repart avec elle.
+    Updated,
     Crumbs { pos: Pos2, items: Vec<Loc> },
     NavigateTo(Loc),
 }
@@ -316,6 +322,7 @@ pub struct App {
     pub focus_search: bool,
     pub options: bool,
     pub is_default: bool,
+    pub update: Update,
     pub system_dark: bool,
     pub sizes: Sizes,
     /// Lancement differe de la recherche pendant la saisie.
@@ -329,12 +336,13 @@ pub struct App {
 
 pub fn run(args: Vec<OsString>) -> i32 {
     let mut set = Settings::load();
-    let restore = args.first().is_some_and(|a| a == "--restore");
+    let updated = args.first().is_some_and(|a| a == "--updated");
+    let restore = updated || args.first().is_some_and(|a| a == "--restore");
     let start: Vec<Loc> = if restore && !set.tabs.is_empty() {
         set.tabs.iter().map(|s| Loc::from_key(s)).collect()
     } else {
         set.active = 0;
-        let v: Vec<Loc> = args.iter().filter(|a| *a != "--restore").map(|a| start_loc(a)).collect();
+        let v: Vec<Loc> = args.iter().filter(|a| *a != "--restore" && *a != "--updated").map(|a| start_loc(a)).collect();
         if v.is_empty() { vec![Loc::Home] } else { v }
     };
     use crate::shell::host::{Kind, start_early};
@@ -350,7 +358,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         .with_drag_and_drop(true)
         .with_active(std::env::var_os("EXPLORER_RS_INACTIVE").is_none());
     let opts = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, dithering: false, ..Default::default() };
-    let r = eframe::run_native("ExplorerRs", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, set, start, restore)))));
+    let r = eframe::run_native("ExplorerRs", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, set, start, restore, updated)))));
     match r {
         Ok(()) => {
             // Fenetre fermee : une compression ou une extraction va a son terme.
@@ -405,7 +413,7 @@ fn start_loc(a: &OsString) -> Loc {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, set: Settings, start: Vec<Loc>, restored: bool) -> Self {
+    fn new(cc: &eframe::CreationContext, set: Settings, start: Vec<Loc>, restored: bool, updated: bool) -> Self {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = cc.window_handle()
             && let RawWindowHandle::Win32(h) = h.as_raw()
@@ -452,6 +460,7 @@ impl App {
             focus_search: false,
             options: false,
             is_default: false,
+            update: Update::Idle,
             system_dark: true,
             sizes: Sizes::new(&ctx),
             search_due: None,
@@ -474,7 +483,9 @@ impl App {
         if crate::shell::secure::is_elevated() {
             a.toast("Lancé en tant qu'administrateur : ce que vous ouvrez d'ici aura aussi tous les droits.");
         }
-        if restored {
+        if updated {
+            a.toast(format!("Explorateur RS {} est installé.", update::current()));
+        } else if restored {
             a.toast("L'explorateur a redémarré après un incident ; vos onglets ont été rouverts.");
         }
         a
@@ -1118,6 +1129,14 @@ impl App {
                 }
             }
             Ev::Toast(s) => self.toast(s),
+            Ev::Update(u) => {
+                // Le panneau peut etre ferme, ou trop etroit pour le message.
+                if let Update::Failed(e) = &u {
+                    self.toast(e.clone());
+                }
+                self.update = u;
+            }
+            Ev::Updated => self.restart(),
             Ev::NavigateTo(l) => self.go(l),
             Ev::Crumbs { pos, items } => {
                 let icon = self.icons.folder(self.px(16.0));
@@ -1341,6 +1360,7 @@ impl App {
                 self.is_default = assoc::is_default(HKEY_CURRENT_USER, assoc::CLASSES, &self.exe);
             }
             Act::Default => self.toggle_default(),
+            Act::Update => self.run_update(),
             Act::Skin(s) => {
                 self.set.skin = s.into();
                 self.retheme();
@@ -1408,6 +1428,73 @@ impl App {
             Err(e) => self.toast(e),
             Ok(()) if self.is_default => self.toast("Les dossiers, les lecteurs et Win+E s'ouvriront ici."),
             Ok(()) => self.toast("L'Explorateur de Windows est de nouveau celui par défaut."),
+        }
+    }
+
+    fn run_update(&mut self) {
+        let failed = |e: String| Ev::Update(Update::Failed(e));
+        let (now, started) = match self.update.clone() {
+            Update::Checking | Update::Loading(_) | Update::Installing => return,
+            Update::Ready(r) => {
+                let (exe, owner) = (self.exe.clone(), chrome::HWND_MAIN.load(Relaxed));
+                let go = self.bg(move |tx| {
+                    let s = match update::fetch(&r, &|n| tx(Ev::Update(Update::Loading(n)))) {
+                        Ok(s) => s,
+                        Err(e) => return tx(failed(e)),
+                    };
+                    tx(Ev::Update(Update::Installing));
+                    let op = Op::Setup { path: s.path().to_string_lossy().into(), owner };
+                    #[cfg(not(feature = "uitest"))]
+                    let o = run_isolated(&exe, &op);
+                    // Les tests n'installent rien : ils imposent le verdict.
+                    #[cfg(feature = "uitest")]
+                    let o = {
+                        let v = std::env::var("EXPLORER_RS_SETUP").unwrap_or_default();
+                        crate::log::write(&format!("setup controle, non lance : {exe:?} {op:?}"));
+                        std::thread::sleep(Duration::from_millis(900));
+                        OpResult { ok: v == "ok", aborted: v == "non", error: Some("Échec simulé".into()), ..Default::default() }
+                    };
+                    drop(s);
+                    tx(match o {
+                        o if o.ok => Ev::Updated,
+                        // Refuse a la demande de Windows : on peut recommencer.
+                        o if o.aborted => Ev::Update(Update::Ready(r)),
+                        o => failed(o.error.unwrap_or_default()),
+                    });
+                });
+                (Update::Loading(0), go)
+            }
+            _ => {
+                let go = self.bg(move |tx| {
+                    tx(match update::check() {
+                        Ok(Some(r)) => Ev::Update(Update::Ready(r)),
+                        Ok(None) => Ev::Update(Update::Latest),
+                        Err(e) => failed(e),
+                    })
+                });
+                (Update::Checking, go)
+            }
+        };
+        if started {
+            self.update = now;
+        }
+    }
+
+    /// Ouvre la version qui vient d'etre installee, avec les memes onglets.
+    fn restart(&mut self) {
+        let pf = crate::shell::util::known_dir(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles);
+        let exe = pf.map(|d| d.join(r"Explorateur RS\explorer-rs.exe")).filter(|p| p.is_file()).unwrap_or_else(|| self.exe.clone());
+        #[cfg(feature = "uitest")]
+        let exe = { let _ = exe; self.exe.clone() };
+        self.closing = true;
+        self.persist();
+        match std::process::Command::new(exe).arg("--updated").spawn() {
+            Ok(_) => self.ctx.send_viewport_cmd(ViewportCommand::Close),
+            Err(_) => {
+                self.closing = false;
+                self.update = Update::Latest;
+                self.toast("Mise à jour installée : fermez puis rouvrez l'explorateur.");
+            }
         }
     }
 

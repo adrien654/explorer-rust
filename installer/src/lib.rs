@@ -227,6 +227,8 @@ pub fn forget_settings() {
         for f in ["state.json", "state.bak", "explorer.log", "explorer.old.log"] {
             let _ = std::fs::remove_file(d.join(f));
         }
+        let _ = std::fs::remove_file(d.join(r"maj\Explorateur-RS-Setup.exe"));
+        let _ = std::fs::remove_dir(d.join("maj"));
         let _ = std::fs::remove_dir(d);
     }
 }

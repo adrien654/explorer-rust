@@ -40,6 +40,7 @@ impl App {
 
     fn options_body(&mut self, ui: &mut Ui, w: f32) {
         let s = self.set.clone();
+        self.update_row(ui, w);
         self.section(ui, w, "Fonctions");
         self.toggle_row(ui, w, "Double volet", "Deux dossiers côte à côte (Ctrl+Maj+D, F6 pour changer)", s.dual, Act::Set(Opt::Dual));
         self.toggle_row(ui, w, "Dossiers dépliables", "Une flèche ouvre le dossier dans la liste Détails", s.tree, Act::Set(Opt::Tree));
@@ -63,6 +64,42 @@ impl App {
         self.toggle_row(ui, w, "Cases à cocher des éléments", "", s.checkboxes, Act::Checkboxes);
         self.toggle_row(ui, w, "Volet de navigation", "", s.nav_pane, Act::NavPane);
         ui.add_space(6.0);
+    }
+
+    /// Version installee, et le bouton de mise a jour.
+    fn update_row(&mut self, ui: &mut Ui, w: f32) {
+        use crate::update::{Update as U, current};
+        let t = self.t;
+        let (note, label, on) = match &self.update {
+            U::Idle => ("Rien n'est vérifié sans votre demande".into(), "Mettre à jour", true),
+            U::Checking => ("Recherche sur GitHub…".into(), "Mettre à jour", false),
+            U::Latest => ("Vous avez la dernière version".into(), "Revérifier", true),
+            U::Ready(r) => (format!("La version {} est disponible", r.version()), "Installer", true),
+            U::Loading(n) => (format!("Téléchargement : {n} %"), "Installer", false),
+            U::Installing => ("Installation : acceptez la demande de Windows".into(), "Installer", false),
+            U::Failed(e) => (e.clone(), "Réessayer", true),
+        };
+        let (r, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
+        let b = Rect::from_center_size(pos2(r.right() - PAD - 54.0, r.center().y + 2.0), vec2(108.0, 30.0));
+        let line = |y: f32| Rect::from_center_size(pos2(r.center().x, y), vec2(w, 18.0)).with_min_x(r.left() + PAD).with_max_x(b.left() - 8.0);
+        let p = ui.painter().clone();
+        text(&p, line(r.center().y - 7.0), &format!("Explorateur RS {}", current()), semibold(13.0), t.text, Align::Min);
+        text(&p, line(r.center().y + 11.0), &note, font(11.5), t.text2, Align::Min);
+        ui.interact(line(r.center().y + 11.0), Id::unique("update-note"), Sense::hover()).on_hover_text(note);
+        let (fill, ink) = if on { (t.accent, t.on_accent) } else { (t.btn(false), t.off) };
+        p.rect_filled(b, 4, fill);
+        let resp = ui.interact(b, Id::unique("update"), if on { Sense::click() } else { Sense::hover() });
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, on, label));
+        if on && resp.hovered() {
+            p.rect_filled(b, 4, t.btn(resp.is_pointer_button_down_on()));
+        }
+        if resp.has_focus() {
+            p.rect_stroke(b, 4, Stroke::new(1.5, t.text), StrokeKind::Outside);
+        }
+        text(&p, b, label, font(12.5), ink, Align::Center);
+        if resp.clicked() {
+            self.acts.push(Act::Update);
+        }
     }
 
     fn section(&self, ui: &mut Ui, w: f32, s: &str) {

@@ -9,6 +9,7 @@ pub mod shell;
 pub mod sizes;
 pub mod supervisor;
 pub mod ui;
+pub mod update;
 #[cfg(feature = "uitest")]
 pub mod uitest;
 
@@ -45,6 +46,12 @@ pub fn entry() -> i32 {
                 // pas ses droits, le bureau rouvre le dossier sans eux.
                 return shell::secure::reopen_unelevated(args.first());
             }
+            supervisor::run(args)
+        }
+        // Relance apres une mise a jour : rouvre les onglets.
+        Some("--updated") => {
+            args.truncate(1);
+            shell::secure::neutral_dir();
             supervisor::run(args)
         }
         _ => {

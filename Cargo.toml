@@ -1,6 +1,6 @@
 [package]
 name = "explorer"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Explorateur de fichiers facon Windows 11, avec le code du Shell isole hors du processus d'interface"
@@ -28,7 +28,9 @@ windows = { version = "0.62", features = [
   "Win32_Globalization",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_Networking_WinHttp",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",

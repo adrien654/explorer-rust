@@ -195,6 +195,7 @@ impl Script {
                     "checks" => Act::Checkboxes,
                     "compact" => Act::Compact,
                     "settings" => Act::Settings,
+                    "update" => Act::Update,
                     "dual" => Act::Set(crate::app::Opt::Dual),
                     "tree" => Act::Set(crate::app::Opt::Tree),
                     "sizes" => Act::Set(crate::app::Opt::Sizes),
