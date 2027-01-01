@@ -33,9 +33,10 @@ fn run() -> Result<(), String> {
     // D'abord : sans l'exe, un dossier encore associe ne s'ouvrirait plus.
     restore_default()?;
     uninstall(&p)?;
-    finish_later(&p);
     if !quiet() {
         ask("Explorateur RS a été désinstallé", "", None, None, false);
     }
+    // En dernier : tant que ce message est ouvert, notre fichier est verrouille.
+    finish_later(&p);
     Ok(())
 }

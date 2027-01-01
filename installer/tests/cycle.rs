@@ -62,8 +62,13 @@ fn install_update_remove() {
     install(&p, b"4", b"4", false).unwrap();
     uninstall(&p).unwrap();
     std::fs::create_dir_all(&p.program).unwrap();
-    std::fs::write(p.program.join("desinstaller.ancien0"), "x").unwrap();
+    let old = p.program.join("desinstaller.ancien0");
+    std::fs::write(&old, &ping).unwrap();
+    // Le desinstalleur reste ouvert plus longtemps que la premiere attente.
+    let mut c = std::process::Command::new(&old).args(["-n", "6", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
     finish_later(&p);
+    c.wait().unwrap();
+    assert!(old.exists(), "encore verrouille jusqu'ici");
     let t = std::time::Instant::now();
     while p.program.exists() && t.elapsed().as_secs() < 10 {
         std::thread::sleep(std::time::Duration::from_millis(100));

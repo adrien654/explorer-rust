@@ -193,12 +193,15 @@ fn leftover(p: &Path) -> bool {
     p.extension().is_some_and(|x| x.to_string_lossy().starts_with("ancien"))
 }
 
-/// Le desinstalleur tourne encore : une commande differee efface son fichier.
+/// Le desinstalleur tourne encore : une commande differee efface son fichier,
+/// en reessayant une trentaine de secondes s'il tarde a se fermer.
 pub fn finish_later(p: &Places) {
     let Ok(rd) = std::fs::read_dir(&p.program) else { return };
     let dels: String = rd.flatten().map(|e| e.path()).filter(|e| leftover(e)).map(|e| format!("del /f /q \"{}\" & ", e.display())).collect();
     let sys = system_dir(false);
-    let line = format!("/d /c \"\"{}\" -n 3 127.0.0.1 >nul & {dels}rd \"{}\"\"", sys.join("ping.exe").display(), p.program.display());
+    let (ping, dir) = (sys.join("ping.exe"), p.program.display());
+    // `rd` ne retire qu'un dossier vide : une reinstallation ne risque rien.
+    let line = format!("/d /c \"for /l %i in (1,1,30) do @if exist \"{dir}\" (\"{}\" -n 2 127.0.0.1 >nul & {dels}rd \"{dir}\")\"", ping.display());
     let _ = std::process::Command::new(sys.join("cmd.exe")).raw_arg(line).creation_flags(0x0800_0000).spawn();
 }
 
